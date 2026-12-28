@@ -49,6 +49,9 @@ $PSQL = $ENV{PLSQL} || 'psql';
 $| = 1;
 
 our %RUNNING_PIDS = ();
+# Data export processes that have failed and their tables
+our $FAILED_CHILDREN = 0;
+our @FAILED_TABLES = ();
 # Multiprocess communication pipe
 our $pipe = undef;
 our $TMP_DIR = File::Spec->tmpdir() || '/tmp';
@@ -299,10 +302,10 @@ $SIG{'CHLD'} = 'DEFAULT';
 ##
 sub spawn
 {
-	my $coderef = shift;
+	my ($coderef, $table) = @_;
 
-	unless (@_ == 0 && $coderef && ref($coderef) eq 'CODE') {
-		print "usage: spawn CODEREF";
+	unless (@_ <= 2 && $coderef && ref($coderef) eq 'CODE') {
+		print "usage: spawn CODEREF [TABLE]";
 		exit 0;
 	}
 
@@ -311,17 +314,54 @@ sub spawn
 		print STDERR "Error: cannot fork: $!\n";
 		return;
 	} elsif ($pid) {
-		$RUNNING_PIDS{$pid} = $pid;
-		return; # the parent
+		$RUNNING_PIDS{$pid} = $table || '';
+		return $pid; # the parent
 	}
 	# the child -- go spawn
+	$FAILED_CHILDREN = 0;
+	@FAILED_TABLES = ();
 	$< = $>;
 	$( = $); # suid progs only
 	if ($^O !~ /MSWin32|dos/i) {
 		binmode(STDOUT, ":encoding(UTF-8)");
 		binmode(STDERR, ":encoding(UTF-8)");
 	}
-	exit &$coderef();
+	# The return value can be a number of rows, it is not a status
+	&$coderef();
+	exit 0;
+}
+
+# Register the end of a data export process
+sub child_ended
+{
+	my ($self, $kid, $status) = @_;
+
+	my $table = delete $RUNNING_PIDS{$kid};
+
+	# The progress bar process does not export anything
+	return if (!$status || $kid == ($self->{logger_pid} || 0));
+
+	my $reason = ($status & 127) ? 'signal ' . ($status & 127) : 'exit code ' . ($status >> 8);
+	$self->logit("ERROR: data export process $kid" . ($table ? " for table $table" : '') . " failed with $reason.\n", 0, 0);
+	$FAILED_CHILDREN++;
+	push(@FAILED_TABLES, $table) if ($table);
+}
+
+# To be called once all data export processes have ended
+sub check_failed_children
+{
+	my $self = shift;
+
+	return if (!$FAILED_CHILDREN);
+
+	# Another partition can have finished the file of the table, the next export would skip the table
+	if ($self->{file_per_table} && !$self->{pg_dsn})
+	{
+		my $dirprefix = $self->{output_dir} ? "$self->{output_dir}/" : '';
+		unlink("${dirprefix}${_}_$self->{output}") foreach (@FAILED_TABLES);
+	}
+
+	$self->logit("FATAL: data export is incomplete, $FAILED_CHILDREN process(es) failed, see errors above.\n", 0, 1);
 }
 
 # With multiprocess we need to wait all childs
@@ -10233,7 +10273,7 @@ sub _get_sql_statements
 			{
 				$pipe = IO::Pipe->new($reader, $writer);
 				$writer->autoflush(1);
-				spawn sub {
+				$self->{logger_pid} = spawn sub {
 					$self->multiprocess_progressbar();
 				};
 			}
@@ -10327,7 +10367,7 @@ sub _get_sql_statements
 									} else {
 										$self->_export_fdw_table_data($table, $dirprefix, $sql_header);
 									}
-								};
+								}, $table;
 
 								$parallel_tables_count++;
 
@@ -10338,7 +10378,7 @@ sub _get_sql_statements
 									if ($kid > 0)
 									{
 										$parallel_tables_count--;
-										delete $RUNNING_PIDS{$kid};
+										$self->child_ended($kid, $?);
 									}
 									usleep(50000);
 								}
@@ -10354,7 +10394,7 @@ sub _get_sql_statements
 										} else {
 											$self->_export_fdw_table_data($table, $dirprefix, $sql_header);
 										}
-									};
+									}, $table;
 
 									$parallel_tables_count++;
 
@@ -10365,7 +10405,7 @@ sub _get_sql_statements
 										if ($kid > 0)
 										{
 											$parallel_tables_count--;
-											delete $RUNNING_PIDS{$kid};
+											$self->child_ended($kid, $?);
 										}
 										usleep(50000);
 									}
@@ -10378,7 +10418,7 @@ sub _get_sql_statements
 							} else {
 								$self->_export_fdw_table_data($table, $dirprefix, $sql_header);
 							}
-						};
+						}, $table;
 
 						$parallel_tables_count++;
 
@@ -10389,7 +10429,7 @@ sub _get_sql_statements
 							if ($kid > 0)
 							{
 								$parallel_tables_count--;
-								delete $RUNNING_PIDS{$kid};
+								$self->child_ended($kid, $?);
 							}
 							usleep(50000);
 						}
@@ -10407,7 +10447,7 @@ sub _get_sql_statements
 								} else {
 									$self->_export_fdw_table_data($table, $dirprefix, $sql_header);
 								}
-							};
+							}, $table;
 
 							$parallel_tables_count++;
 
@@ -10418,7 +10458,7 @@ sub _get_sql_statements
 								if ($kid > 0)
 								{
 									$parallel_tables_count--;
-									delete $RUNNING_PIDS{$kid};
+									$self->child_ended($kid, $?);
 								}
 								usleep(50000);
 							}
@@ -10433,7 +10473,7 @@ sub _get_sql_statements
 						} else {
 							$self->_export_fdw_table_data($table, $dirprefix, $sql_header);
 						}
-					};
+					}, $table;
 
 					$parallel_tables_count++;
 
@@ -10444,7 +10484,7 @@ sub _get_sql_statements
 						if ($kid > 0)
 						{
 							$parallel_tables_count--;
-							delete $RUNNING_PIDS{$kid};
+							$self->child_ended($kid, $?);
 						}
 						usleep(50000);
 					}
@@ -10490,7 +10530,7 @@ sub _get_sql_statements
 			{
 				my $kid = waitpid(-1, WNOHANG);
 				if ($kid > 0) {
-					delete $RUNNING_PIDS{$kid};
+					$self->child_ended($kid, $?);
 				}
 				usleep(50000);
 			}
@@ -10500,6 +10540,7 @@ sub _get_sql_statements
 				kill(10, $k);
 				%RUNNING_PIDS = ();
 			}
+			$self->check_failed_children();
 			# Reopen a new database handler
 			$self->{dbh}->disconnect() if (defined $self->{dbh});
 			if ($self->{oracle_dsn} =~ /dbi:mysql/i) {
@@ -10908,6 +10949,11 @@ sub file_exists
 sub _dump_table
 {
 	my ($self, $dirprefix, $sql_header, $table, $part_name, $is_subpart, $tbpart_name, $sub_tb_name) = @_;
+
+	# Data of a partition is appended to its file, remove what an aborted export has left.
+	if ($part_name && $self->{file_per_table} && !$self->{pg_dsn}) {
+		unlink("${dirprefix}tmp_${table}_${part_name}_$self->{output}");
+	}
 
 	my @cmd_head = ();
 	my @cmd_foot = ();
@@ -16977,10 +17023,11 @@ sub ask_for_data
 			if ($kid > 0)
 			{
 				$self->{ora_conn_count}--;
-				delete $RUNNING_PIDS{$kid};
+				$self->child_ended($kid, $?);
 			}
 			usleep(50000);
 		}
+		$self->check_failed_children();
 		if (defined $pipe)
 		{
 			my $t_name = $part_name || $table;
@@ -17137,10 +17184,18 @@ sub _extract_data
 		else
 		{
 			if (!$self->{use_lob_locator}) {
-				$sth = $dbh->prepare($query,{ora_piece_lob => 1, ora_piece_size => $self->{longreadlen}, ora_exe_mode=>OCI_STMT_SCROLLABLE_READONLY, ora_check_sql => 1}) or $self->logit("FATAL: " . $dbh->errstr . "\n", 0, 1);
+				$sth = $dbh->prepare($query,{ora_piece_lob => 1, ora_piece_size => $self->{longreadlen}, ora_exe_mode=>OCI_STMT_SCROLLABLE_READONLY, ora_check_sql => 1});
 			} else {
-				$sth = $dbh->prepare($query,{'ora_auto_lob' => 0, ora_exe_mode=>OCI_STMT_SCROLLABLE_READONLY, ora_check_sql => 1}) or $self->logit("FATAL: " . $dbh->errstr . "\n", 0, 1);
+				$sth = $dbh->prepare($query,{'ora_auto_lob' => 0, ora_exe_mode=>OCI_STMT_SCROLLABLE_READONLY, ora_check_sql => 1});
 			}
+
+			if (!$sth && $dbh->errstr =~ /ORA-00942/)
+			{
+				$self->logit("WARNING: table $table is not yet physically created and has no data.\n", 0, 0);
+				$dbh->disconnect();
+				return 0;
+			}
+			$self->logit("FATAL: " . $dbh->errstr . "\n", 0, 1) if (!$sth);
 		}
 	}
 	else
@@ -17230,19 +17285,7 @@ sub _extract_data
 		{
 			while ( my $rows = $sth->fetchall_arrayref(undef,$data_limit))
 			{
-				if ( ($self->{parallel_tables} > 1) || (($self->{oracle_copies} > 1) && $self->{defined_pk}{"\L$table\E"}) )
-				{
-					if ($dbh->errstr)
-					{
-						$self->logit("ERROR: " . $dbh->errstr . "\n", 0, 0);
-						last;
-					}
-				}
-				elsif ( $self->{dbh}->errstr )
-				{
-					$self->logit("ERROR: " . $self->{dbh}->errstr . "\n", 0, 0);
-					last;
-				}
+				$self->check_fetch_error($sth, $rname);
 
 				$total_record += @$rows;
 				$self->{current_total_row} += @$rows;
@@ -17264,7 +17307,7 @@ sub _extract_data
 						if ($kid > 0)
 						{
 							$self->{child_count}--;
-							delete $RUNNING_PIDS{$kid};
+							$self->child_ended($kid, $?);
 						}
 						usleep(50000);
 					}
@@ -17284,20 +17327,6 @@ sub _extract_data
 			my @rows = ();
 			while ( my @row = $sth->fetchrow_array())
 			{
-				if ( ($self->{parallel_tables} > 1) || (($self->{oracle_copies} > 1) && $self->{defined_pk}{"\L$table\E"}) )
-				{
-					if ($dbh->errstr)
-					{
-						$self->logit("ERROR: " . $dbh->errstr . "\n", 0, 0);
-						last;
-					}
-				}
-				elsif ( $self->{dbh}->errstr )
-				{
-					$self->logit("ERROR: " . $self->{dbh}->errstr . "\n", 0, 0);
-					last;
-				}
-
 				# Then foreach row use the returned lob locator to retrieve data
 				# and all column with a LOB data type, extract data by chunk
 				for (my $j = 0; $j <= $#$stt; $j++)
@@ -17384,7 +17413,7 @@ sub _extract_data
 							if ($kid > 0)
 							{
 								$self->{child_count}--;
-								delete $RUNNING_PIDS{$kid};
+								$self->child_ended($kid, $?);
 							}
 							usleep(50000);
 						}
@@ -17400,6 +17429,7 @@ sub _extract_data
 					@rows = ();
 				}
 			}
+			$self->check_fetch_error($sth, $rname);
 
 			# Do we just want to test Oracle output speed
 			# Do we just want to test Oracle output speed
@@ -17419,7 +17449,7 @@ sub _extract_data
 					if ($kid > 0)
 					{
 						$self->{child_count}--;
-						delete $RUNNING_PIDS{$kid};
+						$self->child_ended($kid, $?);
 					}
 					usleep(50000);
 				}
@@ -17497,10 +17527,11 @@ sub _extract_data
 		my $kid = waitpid(-1, WNOHANG);
 		if ($kid > 0) {
 			$self->{child_count}--;
-			delete $RUNNING_PIDS{$kid};
+			$self->child_ended($kid, $?);
 		}
 		usleep(50000);
 	}
+	$self->check_failed_children();
 
 	if (defined $pipe)
 	{
@@ -17517,6 +17548,14 @@ sub _extract_data
 
 	# Only useful for single process
 	return $total_record;
+}
+
+# Abort if the last fetch has failed, without this check it looks like the end of data
+sub check_fetch_error
+{
+	my ($self, $sth, $rname) = @_;
+
+	$self->logit("FATAL: can not read all data from $rname: " . $sth->errstr . "\n", 0, 1) if ($sth->err);
 }
 
 sub log_error_copy
