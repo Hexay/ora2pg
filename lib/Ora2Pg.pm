@@ -636,8 +636,8 @@ fi
 $self->{post_lo_script}
 };
 	}
-	$filehdl->print($self->{post_lo_script});
-	$filehdl->close();
+	$self->write_export_file($filehdl, $self->{post_lo_script});
+	$self->close_export_file($filehdl, 1);
 }
 
 =head2 read_export_file FILENAME
@@ -669,15 +669,45 @@ sub close_export_file
 
 	return if (!defined $filehdl);
 
-	if (!$not_compressed && $self->{output} =~ /\.gz$/) {
-		if ($filehdl =~ /IO::File=/) {
-			$filehdl->close();
-		} else {
-			$filehdl->gzclose();
-		}
-	} else {
-		$filehdl->close();
+	if (!$not_compressed && $self->{output} =~ /\.gz$/ && $filehdl !~ /IO::File=/)
+	{
+		my $err = $filehdl->gzclose();
+		$self->logit("FATAL: can't write all data to compressed output file: $err\n", 0, 1) if ($err);
+		return;
 	}
+
+	# The main output file can already be closed
+	return if (!$filehdl->opened());
+
+	$! = $? = 0;
+	my $success = $filehdl->close();
+	# Only $? is set if this is the compression command that has failed
+	my $err = $! || ($? ? "$self->{bzip2} failed" : '');
+	$self->logit("FATAL: can't write all data to output file: $err\n", 0, 1) if ((!$success && $err) || disk_error());
+}
+
+=head2 write_export_file FILEHANDLE DATA
+
+Write data to a file handle and abort if this is not possible.
+
+=cut
+
+sub write_export_file
+{
+	my ($self, $filehdl, $data) = @_;
+
+	return if (!$filehdl->opened());
+
+	$! = 0;
+	my $success = $filehdl->print($data);
+	$self->logit("FATAL: can't write to output file: $!\n", 0, 1) if (!$success || disk_error());
+}
+
+# With an :encoding() layer print() and close() return true even if the data
+# can not be written, $! is the only trace. Must be set to 0 before the call.
+sub disk_error
+{
+	return scalar(grep { $!{$_} } qw(ENOSPC EDQUOT EFBIG EIO));
 }
 
 =head2 modify_struct TABLE_NAME ARRAYOF_FIELDNAME
@@ -10844,8 +10874,8 @@ sub requalify_package_functions
 		$self->requalify_function_call(\$content);
 		if (open(my $fh, '>', $filename)) {
 			$self->set_binmode($fh);
-			print $fh $content;
-			close($fh);
+			$self->write_export_file($fh, $content);
+			$self->close_export_file($fh, 1);
 		} else {
 			print STDERR "ERROR: requalify package functions can't write to $filename, $!\n";
 			return;
@@ -14987,7 +15017,7 @@ sub _save_blob_to_lo
 	$fh->open(">$filename") or $self->logit("FATAL: can not write $filename\n", 0, 1);
 	$fh->binmode(':raw');
 	print $fh $_[0];
-	$fh->close();
+	$self->close_export_file($fh, 1);
 
 	return $filename;
 }
@@ -15065,11 +15095,11 @@ sub dump
 
 	if (!$self->{compress}) {
 		if (defined $fh) {
-			$fh->print($data);
+			$self->write_export_file($fh, $data);
 		} elsif (defined $self->{fhout}) {
-			$self->{fhout}->print($data);
+			$self->write_export_file($self->{fhout}, $data);
 		} else {
-			print $data;
+			$self->write_export_file(\*STDOUT, $data);
 		}
 	} elsif ($self->{compress} eq 'Zlib') {
 		if (not defined $fh) {
@@ -15078,7 +15108,7 @@ sub dump
 			$fh->gzwrite($data) or $self->logit("FATAL: error dumping compressed data\n", 0, 1);
 		}
 	} elsif (defined $self->{fhout}) {
-		 $self->{fhout}->print($data);
+		 $self->write_export_file($self->{fhout}, $data);
 	} else {
 		$self->logit("FATAL: no filehandle to write output, this may not happen\n", 0, 1);
 	}
@@ -15120,7 +15150,7 @@ sub data_dump
 		my $fh = $self->append_export_file($filename);
 		$self->set_binmode($fh) if (!$self->{compress});
 		flock($fh, 2) || die "FATAL: can't lock file $dirprefix$filename\n";
-		$fh->print($data);
+		$self->write_export_file($fh, $data);
 		$self->close_export_file($fh);
 		$self->logit("Written " . length($data) . " bytes to $dirprefix$filename\n", 1);
 		# Reopen default output file
@@ -15132,7 +15162,7 @@ sub data_dump
 		{
  			my $fh = $self->append_export_file($filename);
  			$self->set_binmode($fh) if (!$self->{compress});
- 			$fh->print($data);
+ 			$self->write_export_file($fh, $data);
  			$self->close_export_file($fh);
 			$self->logit("Written " . length($data) . " bytes to $dirprefix$filename\n", 1);
 		}
@@ -15152,7 +15182,7 @@ sub data_dump
 			else
 			{
 				$self->set_binmode($self->{cfhout}) if (!$self->{compress} && $set_encoding);
-				$self->{cfhout}->print($data);
+				$self->write_export_file($self->{cfhout}, $data);
 			}
 		}
 	}
@@ -15184,7 +15214,7 @@ sub read_config
 		$l =~ s/^\s*//; $l =~ s/\s*$//;
 		$self->parse_config($l);
 	}
-	$self->close_export_file($fh);
+	$fh->close();
 }
 
 sub parse_config
