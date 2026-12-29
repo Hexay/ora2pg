@@ -8183,8 +8183,8 @@ BEGIN
 					if ($self->{rename_partition})
 					{
 						$sub_tb_name = $tb_name . '_subpart' . $p;
-					} else {
-						$sub_tb_name = "${table}_$sub_tb_name";
+					} elsif ($self->{export_schema} && !$self->{schema} && ($table =~ /^([^\.]+)\./)) {
+						$sub_tb_name = $1 . '.' . $sub_tb_name;
 					}
 					if (!$self->{quiet} && !$self->{debug} && ($nparts % $PGBAR_REFRESH) == 0)
 					{
