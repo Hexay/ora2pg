@@ -10315,12 +10315,14 @@ sub _get_sql_statements
 						my $part_name = $self->{partitions}{$table}{$pos}{name};
 						next if ($self->{allow_partition} && !grep($_ =~ /^$part_name$/i, @{$self->{allow_partition}}));
 
+						my $has_subpart = 0;
 						if (exists $self->{subpartitions}{$table}{$part_name})
 						{
 							foreach my $p (sort {$a <=> $b} keys %{$self->{subpartitions}{$table}{$part_name}})
 							{
 								my $subpart = $self->{subpartitions}{$table}{$part_name}{$p}{name};
 								next if ($self->{allow_partition} && !grep($_ =~ /^$subpart$/i, @{$self->{allow_partition}}));
+								$has_subpart = 1;
 								spawn sub {
 									if (!$self->{fdw_server} || !$self->{pg_dsn}) {
 										$self->_export_table_data($table, $part_name, $subpart, $pos, $p, $dirprefix, $sql_header);
@@ -10348,9 +10350,10 @@ sub _get_sql_statements
 							{
 								if (!$self->{allow_partition} || grep($_ =~ /^$self->{subpartitions_default}{$table}{$part_name}{name}$/i, @{$self->{allow_partition}}))
 								{
+									$has_subpart = 1;
 									spawn sub {
 										if (!$self->{fdw_server} || !$self->{pg_dsn}) {
-											$self->_export_table_data($table, $part_name, $subpart, $pos, 'default', $dirprefix, $sql_header);
+											$self->_export_table_data($table, $part_name, $self->{subpartitions_default}{$table}{$part_name}{name}, $pos, 'default', $dirprefix, $sql_header);
 										} else {
 											$self->_export_fdw_table_data($table, $dirprefix, $sql_header);
 										}
@@ -10372,9 +10375,12 @@ sub _get_sql_statements
 								}
 							}
 						}
+						# The rows of this partition are already exported with its subpartitions
+						next if ($has_subpart);
+
 						spawn sub {
 							if (!$self->{fdw_server} || !$self->{pg_dsn}) {
-								$self->_export_table_data($table, $part_name, $subpart, $pos, undef, $dirprefix, $sql_header);
+								$self->_export_table_data($table, $part_name, undef, $pos, undef, $dirprefix, $sql_header);
 							} else {
 								$self->_export_fdw_table_data($table, $dirprefix, $sql_header);
 							}
